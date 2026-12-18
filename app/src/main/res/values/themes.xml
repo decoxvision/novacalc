@@ -1,0 +1,6 @@
+<resources>
+    <style name="Theme.NovaCalc" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#050914</item>
+        <item name="android:navigationBarColor">#050914</item>
+    </style>
+</resources>
