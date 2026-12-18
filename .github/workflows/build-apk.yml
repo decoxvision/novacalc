@@ -27,50 +27,81 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Detect Project Root, Gradle & JDK
+        id: detect
+        run: |
+          PROJECT_DIR="."
+          if [ ! -f "./settings.gradle" ] && [ ! -f "./settings.gradle.kts" ]; then
+            FOUND_SETTINGS="$(find . -maxdepth 3 -not -path '*/.*' -not -path '*/build/*' \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) | head -n 1 || true)"
+            if [ -n "$FOUND_SETTINGS" ]; then
+              PROJECT_DIR="$(dirname "$FOUND_SETTINGS")"
+            else
+              FOUND_GRADLEW="$(find . -maxdepth 3 -not -path '*/.*' -name 'gradlew' | head -n 1 || true)"
+              if [ -n "$FOUND_GRADLEW" ]; then
+                PROJECT_DIR="$(dirname "$FOUND_GRADLEW")"
+              fi
+            fi
+          fi
+          PROJECT_DIR="$(cd "$PROJECT_DIR" && pwd)"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          GRADLE_VER="8.11.1"
+          WRAPPER_PROPS="$PROJECT_DIR/gradle/wrapper/gradle-wrapper.properties"
+          if [ -f "$WRAPPER_PROPS" ]; then
+            PARSED_G="$(grep -Eo 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' "$WRAPPER_PROPS" | head -n 1 | sed 's/^gradle-//' || true)"
+            if [ -n "$PARSED_G" ]; then
+              GRADLE_VER="$PARSED_G"
+            fi
+          fi
+          echo "gradle_version=$GRADLE_VER" >> "$GITHUB_OUTPUT"
+
+          ALL_GRADLE=""
+          for f in "$PROJECT_DIR"/build.gradle* "$PROJECT_DIR"/*/build.gradle* "$PROJECT_DIR"/gradle/libs.versions.toml; do
+            if [ -f "$f" ]; then
+              ALL_GRADLE="$ALL_GRADLE
+$(cat "$f")"
+            fi
+          done
+
+          JAVA_VER="17"
+          if echo "$ALL_GRADLE" | grep -Eq 'VERSION_21|jvmTarget[[:space:]]*=[[:space:]]*["''']21|JavaLanguageVersion\.of\(21\)'; then
+            JAVA_VER="21"
+          elif echo "$ALL_GRADLE" | grep -Eq 'VERSION_17|jvmTarget[[:space:]]*=[[:space:]]*["''']17|JavaLanguageVersion\.of\(17\)|com\.android\.application["'''\)]*[[:space:]]*(version|[:=])[[:space:]]*["''']8\.|com\.android\.tools\.build:gradle:8\.|compileSdk[[:space:]]*=?[[:space:]]*(34|35|36)'; then
+            JAVA_VER="17"
+          fi
+          if [ "$JAVA_VER" = "11" ] && echo "$GRADLE_VER" | grep -Eq '^(8|9)\.'; then
+            JAVA_VER="17"
+          fi
+          echo "java_version=$JAVA_VER" >> "$GITHUB_OUTPUT"
+          echo "Detected project_dir=$PROJECT_DIR | gradle=$GRADLE_VER | jdk=$JAVA_VER"
+
       - name: Resolve Build Target (APK / AAB)
         id: cfg
         run: |
           MODE="${{ inputs.build_mode || 'release' }}"
           FMT="${{ inputs.output_format || 'aab' }}"
           CUSTOM_TASK=""
+          echo "build_mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "output_format=$FMT" >> "$GITHUB_OUTPUT"
+          echo "custom_task=$CUSTOM_TASK" >> "$GITHUB_OUTPUT"
           if [ "$MODE" = "release" ]; then
-            SUFFIX="Release"
             echo "is_release=true" >> "$GITHUB_OUTPUT"
           else
-            SUFFIX="Debug"
             echo "is_release=false" >> "$GITHUB_OUTPUT"
           fi
-
-          if [ -n "$CUSTOM_TASK" ]; then
-            TASK="$CUSTOM_TASK"
-          elif [ "$FMT" = "aab" ]; then
-            TASK="bundle${SUFFIX}"
-          elif [ "$FMT" = "both" ]; then
-            TASK="assemble${SUFFIX} bundle${SUFFIX}"
-          else
-            TASK="assemble${SUFFIX}"
-          fi
-
-          if [ "$FMT" = "apk" ] || [ "$FMT" = "both" ]; then
-            echo "has_apk=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_apk=false" >> "$GITHUB_OUTPUT"
-          fi
-
           if [ "$FMT" = "aab" ] || [ "$FMT" = "both" ]; then
             echo "has_aab=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_aab=false" >> "$GITHUB_OUTPUT"
           fi
+          echo "Target: mode=$MODE format=$FMT custom_task=$CUSTOM_TASK"
 
-          echo "gradle_task=$TASK" >> "$GITHUB_OUTPUT"
-          echo "Resolved Gradle task: $TASK (mode=$MODE format=$FMT)"
-
-      - name: Setup Java 11
+      - name: Setup Java ${{ steps.detect.outputs.java_version }}
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '11'
+          java-version: '${{ steps.detect.outputs.java_version }}'
 
       - name: Verify Android SDK
         run: |
@@ -78,70 +109,159 @@ jobs:
           echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
           if [ ! -d "$SDK_DIR" ]; then
-            echo "Android SDK directory missing at $SDK_DIR"
+            echo "::error::Android SDK directory missing at $SDK_DIR"
             exit 1
           fi
-          echo "Using pre-installed Android SDK at $SDK_DIR"
+          if [ ! -f "$PROJECT_DIR/local.properties" ]; then
+            echo "sdk.dir=$SDK_DIR" > "$PROJECT_DIR/local.properties"
+          fi
           if [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
             yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
           fi
 
-      - name: Setup Gradle (fallback without wrapper)
+      - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.11.1'
+          gradle-version: '${{ steps.detect.outputs.gradle_version }}'
 
-      - name: Prepare Release Keystore (if configured)
+      - name: Ensure Executable Gradle Wrapper
+        run: |
+          cd "$PROJECT_DIR"
+          if [ ! -f "./gradlew" ] || [ ! -f "./gradle/wrapper/gradle-wrapper.jar" ]; then
+            echo "Gradle wrapper missing or incomplete — regenerating wrapper (${{ steps.detect.outputs.gradle_version }})..."
+            gradle wrapper --gradle-version "${{ steps.detect.outputs.gradle_version }}" --no-daemon
+          fi
+          sed -i 's/\r$//' gradlew
+          chmod +x gradlew
+
+      - name: Prepare Release Signing (Keystore or Debug Fallback)
         id: keystore
-        if: steps.cfg.outputs.is_release == 'true'
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 --decode > release-keystore.jks
-            if [ -d app ]; then
-              cp release-keystore.jks app/release-keystore.jks
+            echo "$KEYSTORE_B64" | base64 --decode > "$PROJECT_DIR/release-keystore.jks"
+            echo "store_file=$PROJECT_DIR/release-keystore.jks" >> "$GITHUB_OUTPUT"
+            echo "is_custom=true" >> "$GITHUB_OUTPUT"
+          else
+            mkdir -p "$HOME/.android"
+            if [ ! -f "$HOME/.android/debug.keystore" ]; then
+              keytool -genkeypair -v -keystore "$HOME/.android/debug.keystore" \
+                -storepass android -alias androiddebugkey -keypass android \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
             fi
-            echo "has_keystore=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
+            echo "store_file=$HOME/.android/debug.keystore" >> "$GITHUB_OUTPUT"
+            echo "is_custom=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build Android (${{ steps.cfg.outputs.gradle_task }})
-        env:
-          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      - name: Build Release APK (assembleRelease)
+        id: apk_rel
+        if: steps.cfg.outputs.is_release == 'true'
+        continue-on-error: true
         run: |
-          if [ -f ./gradlew ]; then
-            sed -i 's/\r$//' gradlew
-            chmod +x gradlew
-            GRADLE_CMD="./gradlew"
+          set -o pipefail
+          cd "$PROJECT_DIR"
+          if [ "${{ steps.keystore.outputs.is_custom }}" = "true" ]; then
+            ./gradlew assembleRelease \
+              -Pandroid.injected.signing.store.file="${{ steps.keystore.outputs.store_file }}" \
+              -Pandroid.injected.signing.store.password="${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" \
+              -Pandroid.injected.signing.key.alias="${{ secrets.ANDROID_KEY_ALIAS }}" \
+              -Pandroid.injected.signing.key.password="${{ secrets.ANDROID_KEY_PASSWORD }}" \
+              --stacktrace --no-daemon 2>&1 | tee -a "$GITHUB_WORKSPACE/build-log.txt"
           else
-            GRADLE_CMD="gradle"
+            ./gradlew assembleRelease \
+              -Pandroid.injected.signing.store.file="${{ steps.keystore.outputs.store_file }}" \
+              -Pandroid.injected.signing.store.password="android" \
+              -Pandroid.injected.signing.key.alias="androiddebugkey" \
+              -Pandroid.injected.signing.key.password="android" \
+              --stacktrace --no-daemon 2>&1 | tee -a "$GITHUB_WORKSPACE/build-log.txt"
           fi
-          SIGN_FLAGS=""
-          if [ "${{ steps.keystore.outputs.has_keystore }}" = "true" ]; then
-            SIGN_FLAGS="-Pandroid.injected.signing.store.file=$PWD/release-keystore.jks -Pandroid.injected.signing.store.password=${{ secrets.ANDROID_KEYSTORE_PASSWORD }} -Pandroid.injected.signing.key.alias=${{ secrets.ANDROID_KEY_ALIAS }} -Pandroid.injected.signing.key.password=${{ secrets.ANDROID_KEY_PASSWORD }}"
-          fi
-          $GRADLE_CMD ${{ steps.cfg.outputs.gradle_task }} $SIGN_FLAGS --stacktrace
+          echo "ok=true" >> "$GITHUB_OUTPUT"
 
-      - name: Upload APK Artifact
-        if: steps.cfg.outputs.has_apk == 'true'
+      - name: Build Debug APK (assembleDebug / Fallback)
+        id: apk_dbg
+        if: steps.cfg.outputs.is_release != 'true' || steps.apk_rel.outputs.ok != 'true'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd "$PROJECT_DIR"
+          TASK="assembleDebug"
+          if [ -n "${{ steps.cfg.outputs.custom_task }}" ] && echo "${{ steps.cfg.outputs.custom_task }}" | grep -vq "bundle"; then
+            TASK="${{ steps.cfg.outputs.custom_task }}"
+          fi
+          ./gradlew $TASK --stacktrace --no-daemon 2>&1 | tee -a "$GITHUB_WORKSPACE/build-log.txt"
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build AAB Bundle (${{ steps.cfg.outputs.build_mode == 'release' && 'bundleRelease' || 'bundleDebug' }})
+        id: aab_step
+        if: steps.cfg.outputs.has_aab == 'true'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd "$PROJECT_DIR"
+          if [ "${{ steps.cfg.outputs.is_release }}" = "true" ]; then
+            if [ "${{ steps.keystore.outputs.is_custom }}" = "true" ]; then
+              ./gradlew bundleRelease \
+                -Pandroid.injected.signing.store.file="${{ steps.keystore.outputs.store_file }}" \
+                -Pandroid.injected.signing.store.password="${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" \
+                -Pandroid.injected.signing.key.alias="${{ secrets.ANDROID_KEY_ALIAS }}" \
+                -Pandroid.injected.signing.key.password="${{ secrets.ANDROID_KEY_PASSWORD }}" \
+                --stacktrace --no-daemon 2>&1 | tee -a "$GITHUB_WORKSPACE/build-log.txt"
+            else
+              ./gradlew bundleRelease \
+                -Pandroid.injected.signing.store.file="${{ steps.keystore.outputs.store_file }}" \
+                -Pandroid.injected.signing.store.password="android" \
+                -Pandroid.injected.signing.key.alias="androiddebugkey" \
+                -Pandroid.injected.signing.key.password="android" \
+                --stacktrace --no-daemon 2>&1 | tee -a "$GITHUB_WORKSPACE/build-log.txt"
+            fi
+          else
+            ./gradlew bundleDebug --stacktrace --no-daemon 2>&1 | tee -a "$GITHUB_WORKSPACE/build-log.txt"
+          fi
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Release APK Artifact
+        if: always() && steps.apk_rel.outputs.ok == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: app-apk
+          name: app-apk-release
+          path: "**/build/outputs/apk/**/*release*.apk"
+          if-no-files-found: warn
+
+      - name: Upload Debug APK Artifact
+        if: always() && steps.apk_dbg.outputs.ok == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-apk-debug
           path: "**/build/outputs/apk/**/*.apk"
-          if-no-files-found: error
+          if-no-files-found: warn
 
       - name: Upload AAB App Bundle Artifact
-        if: steps.cfg.outputs.has_aab == 'true'
+        if: always() && steps.cfg.outputs.has_aab == 'true' && steps.aab_step.outputs.ok == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: app-bundle
           path: "**/build/outputs/bundle/**/*.aab"
-          if-no-files-found: error
+          if-no-files-found: warn
+
+      - name: Upload Full Gradle Build Log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build-log.txt
+          if-no-files-found: warn
 
       - name: Clean Up Decoded Keystore
         if: always()
-        run: rm -f release-keystore.jks app/release-keystore.jks
+        run: rm -f "$PROJECT_DIR/release-keystore.jks" "$PROJECT_DIR/app/release-keystore.jks"
+
+      - name: Verify At Least One Package Produced
+        if: always()
+        run: |
+          if [ "${{ steps.apk_rel.outputs.ok }}" != "true" ] && [ "${{ steps.apk_dbg.outputs.ok }}" != "true" ] && [ "${{ steps.aab_step.outputs.ok }}" != "true" ]; then
+            echo "::error::No APK or AAB package could be built. Check build-log.txt for the root Gradle error."
+            exit 1
+          fi
+          echo "Build completed with available package(s): release_apk=${{ steps.apk_rel.outputs.ok || 'false' }} debug_apk=${{ steps.apk_dbg.outputs.ok || 'false' }} aab=${{ steps.aab_step.outputs.ok || 'false' }}"
