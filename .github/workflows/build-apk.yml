@@ -23,6 +23,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -56,21 +58,22 @@ jobs:
           fi
           echo "gradle_version=$GRADLE_VER" >> "$GITHUB_OUTPUT"
 
-          ALL_GRADLE=""
+          JAVA_VER="17"
+          GRADLE_MATCH=""
           for f in "$PROJECT_DIR"/build.gradle* "$PROJECT_DIR"/*/build.gradle* "$PROJECT_DIR"/gradle/libs.versions.toml; do
             if [ -f "$f" ]; then
-              ALL_GRADLE="$ALL_GRADLE
-$(cat "$f")"
+              if grep -Eq 'VERSION_21|jvmTarget[[:space:]]*=[[:space:]]*["''']21|JavaLanguageVersion.of(21)' "$f" 2>/dev/null; then
+                GRADLE_MATCH="21"
+                break
+              fi
+              if grep -Eq 'VERSION_17|jvmTarget[[:space:]]*=[[:space:]]*["''']17|JavaLanguageVersion.of(17)|com.android.application["''')]*[[:space:]]*(version|[:=])[[:space:]]*["''']8.|com.android.tools.build:gradle:8.|compileSdk[[:space:]]*=?[[:space:]]*(34|35|36)' "$f" 2>/dev/null; then
+                GRADLE_MATCH="17"
+              fi
             fi
           done
-
-          JAVA_VER="17"
-          if echo "$ALL_GRADLE" | grep -Eq 'VERSION_21|jvmTarget[[:space:]]*=[[:space:]]*["''']21|JavaLanguageVersion\.of\(21\)'; then
-            JAVA_VER="21"
-          elif echo "$ALL_GRADLE" | grep -Eq 'VERSION_17|jvmTarget[[:space:]]*=[[:space:]]*["''']17|JavaLanguageVersion\.of\(17\)|com\.android\.application["'''\)]*[[:space:]]*(version|[:=])[[:space:]]*["''']8\.|com\.android\.tools\.build:gradle:8\.|compileSdk[[:space:]]*=?[[:space:]]*(34|35|36)'; then
-            JAVA_VER="17"
-          fi
-          if [ "$JAVA_VER" = "11" ] && echo "$GRADLE_VER" | grep -Eq '^(8|9)\.'; then
+          if [ -n "$GRADLE_MATCH" ]; then
+            JAVA_VER="$GRADLE_MATCH"
+          elif [ "$JAVA_VER" = "11" ] && echo "$GRADLE_VER" | grep -Eq '^(8|9).'; then
             JAVA_VER="17"
           fi
           echo "java_version=$JAVA_VER" >> "$GITHUB_OUTPUT"
@@ -193,7 +196,7 @@ $(cat "$f")"
           ./gradlew $TASK --stacktrace --no-daemon 2>&1 | tee -a "$GITHUB_WORKSPACE/build-log.txt"
           echo "ok=true" >> "$GITHUB_OUTPUT"
 
-      - name: Build AAB Bundle (${{ steps.cfg.outputs.build_mode == 'release' && 'bundleRelease' || 'bundleDebug' }})
+      - name: Build AAB Bundle (${{ steps.cfg.outputs.build_mode }})
         id: aab_step
         if: steps.cfg.outputs.has_aab == 'true'
         continue-on-error: true
