@@ -32,6 +32,7 @@ jobs:
       - name: Detect Project Root, Gradle & JDK
         id: detect
         run: |
+          # detect-v2
           PROJECT_DIR="."
           if [ ! -f "./settings.gradle" ] && [ ! -f "./settings.gradle.kts" ]; then
             FOUND_SETTINGS="$(find . -maxdepth 3 -not -path '*/.*' -not -path '*/build/*' \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) | head -n 1 || true)"
@@ -62,18 +63,18 @@ jobs:
           GRADLE_MATCH=""
           for f in "$PROJECT_DIR"/build.gradle* "$PROJECT_DIR"/*/build.gradle* "$PROJECT_DIR"/gradle/libs.versions.toml; do
             if [ -f "$f" ]; then
-              if grep -Eq 'VERSION_21|jvmTarget[[:space:]]*=[[:space:]]*["''']21|JavaLanguageVersion.of(21)' "$f" 2>/dev/null; then
+              if grep -Eq 'VERSION_21|jvmTarget[[:space:]]*=[[:space:]]*.21|JavaLanguageVersion\.of\(21\)' "$f" 2>/dev/null; then
                 GRADLE_MATCH="21"
                 break
               fi
-              if grep -Eq 'VERSION_17|jvmTarget[[:space:]]*=[[:space:]]*["''']17|JavaLanguageVersion.of(17)|com.android.application["''')]*[[:space:]]*(version|[:=])[[:space:]]*["''']8.|com.android.tools.build:gradle:8.|compileSdk[[:space:]]*=?[[:space:]]*(34|35|36)' "$f" 2>/dev/null; then
+              if grep -Eq 'VERSION_17|jvmTarget[[:space:]]*=[[:space:]]*.17|JavaLanguageVersion\.of\(17\)|com\.android\.application[^0-9]*8\.|com\.android\.tools\.build:gradle:8\.|compileSdk[[:space:]]*=?[[:space:]]*(34|35|36)' "$f" 2>/dev/null; then
                 GRADLE_MATCH="17"
               fi
             fi
           done
           if [ -n "$GRADLE_MATCH" ]; then
             JAVA_VER="$GRADLE_MATCH"
-          elif [ "$JAVA_VER" = "11" ] && echo "$GRADLE_VER" | grep -Eq '^(8|9).'; then
+          elif [ "$JAVA_VER" = "11" ] && echo "$GRADLE_VER" | grep -Eq '^(8|9)\.'; then
             JAVA_VER="17"
           fi
           echo "java_version=$JAVA_VER" >> "$GITHUB_OUTPUT"
